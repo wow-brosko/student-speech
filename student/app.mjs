@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { SpeechEngine, Transcript } from "./engine.mjs";
+
+const ui = Object.fromEntries([...document.querySelectorAll("[id]")].map((node) => [node.id, node]));
+const copy = {
+  ru: {
+    interface: "Язык интерфейса", transcript: "Расшифровка", copy: "Копировать", clear: "Очистить",
+    audioLanguage: "Язык речи", source: "Исходный код", placeholder: "Здесь появится распознанный текст.",
+    prepare: "Загрузить модель", record: "Записать", stop: "Остановить", cancel: "Отменить",
+    local: "Работает локально", ready: "Готово к записи · Работает локально", loading: "Загрузка модели",
+    opening: "Подключаем микрофон", closing: "Завершаем распознавание",
+    initializing: "Подготовка модели", recording: "Идёт запись · Аудио остаётся на устройстве",
+    unavailable: "Для записи нужен браузер с WebAssembly и доступом к микрофону по HTTPS.",
+    error: "Распознавание прервалось. Полученный текст сохранён.", downloadError: "Модель не загрузилась. Попробуйте ещё раз.",
+    microphone: "Микрофон недоступен. Проверьте разрешение и попробуйте ещё раз.",
+    copied: "Текст скопирован", copyError: "Не удалось скопировать. Выделите текст и скопируйте вручную.",
+  },
+  en: {
+    interface: "Interface language", transcript: "Transcript", copy: "Copy", clear: "Clear",
+    audioLanguage: "Spoken language", source: "Source code", placeholder: "Your transcript will appear here.",
+    prepare: "Load model", record: "Record", stop: "Stop", cancel: "Cancel",
+    local: "Runs locally", ready: "Ready to record · Runs locally", loading: "Downloading model",
+    opening: "Connecting microphone", closing: "Finishing transcription",
+    initializing: "Preparing model", recording: "Recording · Audio stays on this device",
+    unavailable: "Recording requires a browser with WebAssembly and microphone access over HTTPS.",
+    error: "Transcription stopped. Existing text was kept.", downloadError: "The model did not load. Try again.",
+    microphone: "Microphone unavailable. Check your permission and try again.",
+    copied: "Copied to clipboard", copyError: "Could not copy. Select the text and copy it manually.",
+  },
+};
+
+let locale = navigator.language.startsWith("ru") ? "ru" : "en";
+try { locale = localStorage.getItem("student-speech.locale") || locale; } catch {}
+if (!(locale in copy)) locale = "en";
+let phase = "prepare";
+let status = "local";
+let engine;
+let capture;
+let progress;
+const supportedLanguages = ["ru", "en", "uk"];
+const browserLanguage = navigator.language.split("-")[0];
+let language = supportedLanguages.includes(browserLanguage) ? browserLanguage : locale;
+try {
+  const savedLanguage = localStorage.getItem("student-speech.language");
+  if (supportedLanguages.includes(savedLanguage)) language = savedLanguage;
+} catch {}
+ui.language.value = language;
+const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+const available = window.isSecureContext && window.WebAssembly && window.Worker
+  && window.DecompressionStream && navigator.mediaDevices?.getUserMedia
+  && AudioContextClass && window.AudioWorkletNode;
+
+function render() {
+  const strings = copy[locale];
+  const busy = ["loading", "opening", "recording", "closing"].includes(phase);
+  const labels = { prepare: "prepare", ready: "record", recording: "stop", loading: "cancel",
+    opening: "cancel", closing: "stop" };
+  ui["record-label"].textContent = strings[labels[phase]];
+  ui.record.dataset.recording = String(phase === "recording");
+  ui.record.disabled = !available || phase === "closing";
+  ui.language.disabled = busy;
+  ui.clear.disabled = busy || !ui.transcript.value;
+  ui.copy.disabled = !ui.transcript.value;
+  ui.transcript.readOnly = ["opening", "recording", "closing"].includes(phase);
+  let detail = strings[available ? status : "unavailable"];
+  if (status === "loading" && progress !== undefined) detail += " · " + Math.round(progress * 100) + "%";
+  if (ui.status.textContent !== detail) ui.status.textContent = detail;
+  ui.progress.hidden = status !== "loading" && status !== "initializing";
+  if (progress === undefined || status === "initializing") ui.progress.removeAttribute("value");
+  else ui.progress.value = progress;
+}
+
+function setPhase(next, reason) {
+  phase = next;
+  status = reason;
+  render();
+}
+
+function localize() {
+  document.documentElement.lang = locale;
+  ui.locale.value = locale;
+  ui.transcript.placeholder = copy[locale].placeholder;
+  for (const element of document.querySelectorAll("[data-copy]")) {
+    element.textContent = copy[locale][element.dataset.copy];
+  }
+  render();
+}
+
+async function prepare() {
+  progress = undefined;
+  const candidate = new SpeechEngine();
+  engine = candidate;
+  setPhase("loading", "loading");
+  performance.mark("speech-model-start");
+  try {
+    await candidate.load(
+      (ratio) => {
+        if (engine !== candidate) return;
+        progress = ratio;
+        render();
+      },
+      () => {
+        if (engine !== candidate) return;
+        performance.mark("speech-model-initialize");
+        setPhase("loading", "initializing");
+      },
+    );
+    if (engine !== candidate) return;
+    performance.mark("speech-model-ready");
+    setPhase("ready", "ready");
+  } catch {
+    if (engine === candidate) discard("downloadError");
+  }
+}
+
+function release(recording) {
+  recording.worklet?.disconnect();
+  recording.input?.disconnect();
+  recording.stream?.getTracks().forEach((track) => track.stop());
+  recording.context.close().catch(() => {});
+}
+
+function discard(reason) {
+  if (capture) release(capture);
+  capture = undefined;
+  engine?.close();
+  engine = undefined;
+  setPhase("prepare", reason);
+}
+
+function display(recording, events) {
+  if (capture !== recording) return;
+  const transcript = recording.transcript.update(events);
+  if (!transcript) return;
+  if (!recording.hasText) performance.mark("speech-first-text");
+  recording.hasText = true;
+  ui.transcript.value = recording.prefix + transcript;
+  ui.transcript.scrollTop = ui.transcript.scrollHeight;
+  render();
+}
+
+async function start() {
+  let recording;
+  try {
+    const worker = engine;
+    const context = new AudioContextClass();
+    recording = { context, worker, transcript: new Transcript(), prefix: ui.transcript.value };
+    if (recording.prefix && !/\s$/.test(recording.prefix)) recording.prefix += "\n";
+    capture = recording;
+    setPhase("opening", "opening");
+    const running = context.resume();
+    const microphone = navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
+      if (capture !== recording) stream.getTracks().forEach((track) => track.stop());
+      else recording.stream = stream;
+    });
+    await Promise.all([
+      microphone, running, worker.request("start", { language: ui.language.value }),
+      context.audioWorklet.addModule(new URL("./microphone-worklet.js", import.meta.url)),
+    ]);
+    if (capture !== recording) return;
+    if (!recording.stream?.active || context.state !== "running") throw new Error("microphone");
+    const input = context.createMediaStreamSource(recording.stream);
+    const worklet = new AudioWorkletNode(context, "speech-microphone", { numberOfOutputs: 0 });
+    recording.input = input;
+    recording.worklet = worklet;
+    worklet.port.onmessage = ({ data: pcm }) => {
+      if (capture !== recording || phase !== "recording") return;
+      worker.request("audio", { pcm }, [pcm.buffer]).then((events) => display(recording, events))
+        .catch(() => { if (capture === recording) discard("error"); });
+    };
+    worklet.onprocessorerror = () => { if (capture === recording) discard("error"); };
+    for (const track of recording.stream.getTracks()) {
+      track.addEventListener("ended", () => { if (capture === recording) end(); }, { once: true });
+    }
+    input.connect(worklet);
+    performance.mark("speech-record-start");
+    setPhase("recording", "recording");
+  } catch {
+    if (capture === recording) discard("microphone");
+  }
+}
+
+async function end() {
+  if (phase !== "recording") return;
+  const recording = capture;
+  setPhase("closing", "closing");
+  release(recording);
+  try {
+    display(recording, await recording.worker.request("stop"));
+    if (capture !== recording) return;
+    capture = undefined;
+    setPhase("ready", "ready");
+  } catch {
+    if (capture === recording) discard("error");
+  }
+}
+
+ui.record.addEventListener("click", () => {
+  if (phase === "prepare") prepare().catch(() => discard("downloadError"));
+  else if (phase === "ready") start();
+  else if (phase === "recording") end();
+  else if (phase === "loading" || phase === "opening") discard("local");
+});
+ui.locale.addEventListener("change", () => {
+  locale = ui.locale.value;
+  try { localStorage.setItem("student-speech.locale", locale); } catch {}
+  localize();
+});
+ui.language.addEventListener("change", () => {
+  try { localStorage.setItem("student-speech.language", ui.language.value); } catch {}
+});
+ui.transcript.addEventListener("input", render);
+ui.clear.addEventListener("click", () => {
+  ui.transcript.value = "";
+  ui.transcript.focus();
+  render();
+});
+ui.copy.addEventListener("click", async () => {
+  const before = phase;
+  let message = "copied";
+  try { await navigator.clipboard.writeText(ui.transcript.value); } catch { message = "copyError"; }
+  if (phase === before && ["prepare", "ready"].includes(phase)) setPhase(phase, message);
+});
+window.addEventListener("pagehide", () => discard("local"));
+localize();
