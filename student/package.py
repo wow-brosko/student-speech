@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 APP_FILES = (
@@ -25,6 +26,7 @@ APP_FILES = (
     "benchmark.mjs",
     "benchmark.pcm",
     "provenance.md",
+    "embedding.md",
     "silero-vad-LICENSE",
 )
 
@@ -34,7 +36,17 @@ def main():
     parser.add_argument("assets", type=Path, help="directory holding the four pinned upstream assets")
     parser.add_argument("output", type=Path, help="new directory outside the source checkout")
     parser.add_argument("--source-commit", required=True, help="full Student Speech source commit SHA")
+    parser.add_argument("--wasm-artifact", type=Path, help="verified CI artifact directory for this source commit")
+    parser.add_argument("--embed-parent", action="append", default=[], help="permitted exact HTTPS parent origin")
     args = parser.parse_args()
+    for origin in args.embed_parent:
+        try:
+            part = urlsplit(origin)
+            if (part.scheme != "https" or not part.hostname or part.username is not None
+                    or origin != f"https://{part.netloc}" or "*" in part.netloc):
+                raise ValueError
+        except ValueError:
+            parser.error("--embed-parent must be an exact HTTPS origin")
     if not re.fullmatch(r"[a-f0-9]{40}", args.source_commit):
         parser.error("--source-commit must be a full lowercase Git SHA")
     source = Path(__file__).resolve().parent
@@ -54,14 +66,23 @@ def main():
         parser.error("the output directory must be outside the source checkout")
 
     manifest = json.loads((source / "assets.json").read_text(encoding="utf-8"))
+    wasm_path = "web/tinyasr.wasm"
+    receipt = None
+    if args.wasm_artifact:
+        receipt = json.loads((args.wasm_artifact / "wasm-build.json").read_text(encoding="utf-8"))
+        if (receipt.get("source_commit") != revision or not re.fullmatch(r"[a-f0-9]{64}", receipt.get("sha256", ""))
+                or type(receipt.get("build_run_id")) is not int or receipt["build_run_id"] <= 0):
+            parser.error("WASM receipt is invalid or belongs to a different source commit")
+        manifest["files"][wasm_path] = receipt["sha256"]
     assets = {}
     for upstream_path, expected in manifest["files"].items():
-        file = args.assets / Path(upstream_path).name
+        file = (args.wasm_artifact / "student-speech.wasm"
+                if args.wasm_artifact and upstream_path == wasm_path else args.assets / Path(upstream_path).name)
         with file.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if digest != expected:
             parser.error(f"unexpected SHA-256 for {file.name}")
-        assets[file.name] = file
+        assets[Path(upstream_path).name] = file
 
     output.mkdir()
     (output / "assets").mkdir()
@@ -70,6 +91,11 @@ def main():
     shutil.copyfile(source.parent / "LICENSE", output / "LICENSE")
     for name, file in assets.items():
         shutil.copyfile(file, output / "assets" / name)
+    if receipt is not None:
+        (output / "assets.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        (output / "wasm-build.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    if args.embed_parent:
+        (output / "embed-parents.json").write_text(json.dumps(args.embed_parent) + "\n", encoding="utf-8")
     source_page = output / "source.html"
     source_page.write_text(source_page.read_text(encoding="utf-8").replace(
         'href="https://github.com/wow-brosko/student-speech"',

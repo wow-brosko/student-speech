@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { SpeechEngine, Transcript } from "./engine.mjs";
-import { qualify } from "./benchmark.mjs";
+import { qualify, invalidate, simdModule } from "./benchmark.mjs";
 
 const protocol = "student-speech-v1";
 const maxSamples = 16000;
 const maxBuffered = 48000;
+const maxSessionSamples = 4800000;
 const languages = new Set(["en", "ru", "uk"]);
-// A tiny module that returns a v128, to test SIMD before downloading any weights.
-const simdModule = Uint8Array.from([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11]);
 
 function originAllowed(list, origin) {
   if (!Array.isArray(list)) return false;
@@ -26,7 +25,7 @@ function handle(port) {
   let state = "idle";
   let engine;
   let active;
-  let idleTimer;
+  let cacheVersion;
   let timeout;
   let generation = 0;
   let lastId = 0;
@@ -37,7 +36,6 @@ function handle(port) {
 
   function reset() {
     generation++;
-    clearTimeout(idleTimer);
     clearTimeout(timeout);
     engine?.close();
     engine = undefined;
@@ -45,19 +43,36 @@ function handle(port) {
     state = "idle";
   }
 
-  function setIdle() {
-    clearTimeout(idleTimer);
-    idleTimer = setTimeout(reset, 45_000);
+  async function cancelTake() {
+    if (state === "idle" || state === "ready") return state === "ready";
+    if (state === "preparing") { reset(); return false; }
+    const version = ++generation;
+    clearTimeout(timeout);
+    active = undefined;
+    state = "cancelling";
+    try {
+      await engine.request("cancel");
+      if (generation !== version) return false;
+      state = "ready";
+      return true;
+    } catch {
+      if (generation === version) reset();
+      return false;
+    }
   }
 
   function failure(id, code) {
     const text = active?.lastText ?? "";
+    if (["engine_failed", "buffer_full", "session_expired"].includes(code) && cacheVersion) invalidate(cacheVersion);
     reset();
     send("error", id, { code, text });
   }
 
   const close = () => { reset(); port.close(); };
-  window.addEventListener("pagehide", close, { once: true });
+  window.addEventListener("pagehide", (event) => {
+    if (!event.persisted) close();
+    else if (["starting", "recording", "stopping"].includes(state)) void cancelTake();
+  });
 
   function sendPcm(samples, id, take) {
     const sequence = take.seq++;
@@ -85,9 +100,13 @@ function handle(port) {
       send("availability", id, { available: canRun() });
       return;
     }
-    if (type === "cancel" || type === "release") {
+    if (type === "cancel") {
+      send("cancelled", id, { ready: await cancelTake() });
+      return;
+    }
+    if (type === "release") {
       reset();
-      send(type === "cancel" ? "cancelled" : "released", id);
+      send("released", id);
       return;
     }
     const version = generation;
@@ -109,19 +128,18 @@ function handle(port) {
         );
         if (generation !== version) return;
         send("testing", id);
-        const measurement = await qualify(candidate, protocol + ":" + revision);
+        cacheVersion = protocol + ":" + revision;
+        const measurement = await qualify(candidate, cacheVersion);
         if (generation !== version) return;
         state = "ready";
-        setIdle();
         send("ready", id, { version: revision, rtf: measurement.rtf, firstMs: measurement.firstMs });
         return;
       }
       if (type === "start" && state === "ready" && languages.has(data.language)) {
         state = "starting";
-        clearTimeout(idleTimer);
         await engine.request("start", { language: data.language });
         if (generation !== version) return;
-        active = { id, seq: 0, outstanding: 0, transcript: new Transcript(), lastText: "" };
+        active = { id, seq: 0, received: 0, outstanding: 0, transcript: new Transcript(), lastText: "" };
         timeout = setTimeout(() => failure(id, "session_expired"), 310_000);
         state = "recording";
         send("started", id, { session: id });
@@ -135,6 +153,10 @@ function handle(port) {
           return;
         }
         const samples = new Float32Array(data.pcm);
+        if (active.received + samples.length > maxSessionSamples) {
+          failure(id, "invalid_audio");
+          return;
+        }
         if (active.outstanding + samples.length > maxBuffered) {
           failure(id, "buffer_full");
           return;
@@ -145,6 +167,7 @@ function handle(port) {
             return;
           }
         }
+        active.received += samples.length;
         sendPcm(samples, id, active);
         return;
       }
@@ -157,7 +180,6 @@ function handle(port) {
         active = undefined;
         clearTimeout(timeout);
         state = "ready";
-        setIdle();
         send("final", id, { text, session: take.id });
         return;
       }

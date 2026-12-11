@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Resampling adapted from the tinyasr web demo by dkaraush and contributors.
 class SpeechMicrophone extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
     this.ratio = sampleRate / 16000;
     this.offset = 0;
     this.previousInput = 0;
     this.previousFiltered = 0;
     this.output = [];
+    this.total = 0;
+    const maximum = options?.processorOptions?.maxSamples;
+    this.maximum = Number.isSafeInteger(maximum) && maximum > 0 && maximum <= 4800000 ? maximum : 4800000;
     this.finished = false;
     this.port.onmessage = ({ data }) => { if (data?.type === "flush") this.flush(data.id); };
   }
@@ -16,7 +19,11 @@ class SpeechMicrophone extends AudioWorkletProcessor {
   flush(id) {
     // offset === -1 means the next sample lands exactly on the last input sample; anything
     // later would need unseen input, so it is not extrapolated.
-    if (this.offset <= -1 + 1e-9) this.output.push(this.previousFiltered);
+    if (!this.finished && this.total < this.maximum && this.offset <= -1 + 1e-9) this.output.push(this.previousFiltered);
+    this.finish({ type: "flushed", id });
+  }
+
+  finish(message) {
     if (this.output.length) {
       const frame = Float32Array.from(this.output);
       this.port.postMessage(frame, [frame.buffer]);
@@ -24,7 +31,7 @@ class SpeechMicrophone extends AudioWorkletProcessor {
     this.output = [];
     this.offset = 0;
     this.finished = true;
-    this.port.postMessage({ type: "flushed", id });
+    this.port.postMessage(message);
   }
 
   process(inputs) {
@@ -42,6 +49,10 @@ class SpeechMicrophone extends AudioWorkletProcessor {
       const index = Math.floor(position);
       const before = index < 0 ? this.previousFiltered : filtered[index];
       this.output.push(before + (filtered[index + 1] - before) * (position - index));
+      if (++this.total === this.maximum) {
+        this.finish({ type: "limit" });
+        return false;
+      }
       position += this.ratio;
     }
     this.offset = position - channel.length;

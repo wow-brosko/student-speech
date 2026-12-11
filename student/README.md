@@ -9,7 +9,7 @@ The standalone recorder uses the upstream tinyasr engine with an editable transc
 3. Run `python student/package.py /path/to/assets /path/to/new-preview --source-commit COMMIT_SHA`. The output contains `SHA256SUMS`.
 4. Run `python -m http.server 8765 --bind 127.0.0.1 --directory /path/to/new-preview` and open `http://127.0.0.1:8765/` in a browser. Use HTTPS on a non-loopback origin.
 
-To rebuild the single-thread engine from source, install Rust and its `wasm32-unknown-unknown` target. Run `bash student/build-wasm.sh /path/to/tinyasr.wasm`. The pinned upstream prebuilt engine in the preview manifest identifies separate bytes. A newly rebuilt WASM needs a new, checked manifest and build record before distribution.
+GitHub CI builds the single-thread engine from source. Download `student-speech-wasm` from the successful run for the exact checkout commit, then pass its directory as `--wasm-artifact`. The packager verifies the receipt and WASM hash and writes the actual engine hash to the served manifest. For a manual rebuild, install Rust and its `wasm32-unknown-unknown` target, then run `bash student/build-wasm.sh /path/to/tinyasr.wasm`. The default preview uses the pinned upstream prebuilt WASM.
 
 ## Attribution and source
 

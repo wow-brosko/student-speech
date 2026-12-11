@@ -41,6 +41,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           sparse-checkout: |
             include
             src
@@ -59,3 +60,26 @@ jobs:
           }
           JS
           sha256sum "$RUNNER_TEMP/student-speech.wasm"
+      - name: Record build provenance
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          work = Path(os.environ["RUNNER_TEMP"])
+          data = (work / "student-speech.wasm").read_bytes()
+          receipt = {
+              "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+              "build_run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
+              "sha256": hashlib.sha256(data).hexdigest(),
+          }
+          (work / "wasm-build.json").write_text(json.dumps(receipt, indent=2) + "\n")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: student-speech-wasm
+          path: |
+            ${{ runner.temp }}/student-speech.wasm
+            ${{ runner.temp }}/wasm-build.json
+          if-no-files-found: error
+          retention-days: 21

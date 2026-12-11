@@ -48,9 +48,9 @@ function boot({ allowed = [ORIGIN] } = {}) {
     DecompressionStream: class {}, crypto: { subtle: {} },
   };
   const fetch = async () => ({ ok: true, json: async () => allowed });
-  const fn = new Function("window", "fetch", "SpeechEngine", "Transcript", "qualify",
+  const fn = new Function("window", "fetch", "SpeechEngine", "Transcript", "qualify", "invalidate", "simdModule",
     "setTimeout", "clearTimeout", "isSecureContext", "globalThis", source);
-  fn(window, fetch, SpeechEngine, Transcript, qualify,
+  fn(window, fetch, SpeechEngine, Transcript, qualify, () => {}, new Uint8Array(),
     (cb) => { timers.set(++timerId, cb); return timerId; },
     (id) => timers.delete(id), true, fakeGlobal);
 

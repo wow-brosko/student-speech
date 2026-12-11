@@ -63,3 +63,14 @@ a { color: inherit; text-underline-offset: .2em; }
   .audio-language { order: 1; }
   .feedback { order: 2; flex-basis: 100%; }
 }
+@media (max-width: 430px) {
+  main { padding: 1rem; }
+  header { margin-bottom: 1rem; }
+  .toolbar { flex-flow: row wrap; align-items: center; padding: .3rem .6rem; gap: .25rem; }
+  .toolbar label { min-width: 0; overflow-wrap: anywhere; }
+  .actions { gap: .25rem; }
+  .actions button { min-height: 2.75rem; min-width: 2.75rem; padding: .45rem .6rem; }
+  textarea { min-height: 10rem; padding: .85rem; }
+  .controls { flex-wrap: wrap; padding: .75rem; }
+  #record { min-width: 8rem; }
+}

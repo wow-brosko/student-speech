@@ -2,6 +2,8 @@
 
 The deployment uses a dedicated HTTPS virtual host and a directory of versioned static files. An active release needs no application worker, database or credentials. Verify the source and license materials before publishing a package.
 
+The [Nginx reference](nginx-reference.conf) contains the standalone and embedded policies in one dedicated host. Use the existing ACME client and confirm its certificate paths before enabling HTTPS. The root redirect include holds one line, for example `return 302 /r/2026-12-12.1/;`. Set `--embed-parent https://ai.abrosko.ru` during packaging only when the separate client integration is approved. The packager includes the served allowlist in its checksums.
+
 ## Stage and verify
 
 1. Build on a development or CI host. Check the asset manifest and verify the assembled package with `sha256sum -c SHA256SUMS`. Record the source commit and hashes.

@@ -27,12 +27,12 @@ The frame checks that the sender is its parent and its origin is on the list. It
 | `start` | `language` is `en`, `ru` or `uk` | `started` with the new numeric `session` |
 | `audio` | `session`, zero-based `sequence`, transferred `pcm` | Optional `partial` with `text`, then `ack`, both with `session` and `sequence` |
 | `stop` | `session` | `final` with `session` and `text` |
-| `cancel` | None | `cancelled` |
+| `cancel` | None | `cancelled` with boolean `ready` |
 | `release` | None | `released` |
 
 Send each audio block once in order. `pcm` is a transferred `ArrayBuffer` of native-endian Float32 samples, each finite and within −1 to 1. Use mono 16 kHz with 1–16,000 samples per block and no more than 48,000 samples awaiting acknowledgement. The terminal `final` and each `partial` replace the current take's recognized text. Discard late events by session. Text can be empty.
 
-The frame expires a take after 310 seconds and releases the idle engine after 45 seconds. After cancellation, explicit release or idle expiry, call `prepare` again. The caller may remove the frame once it has released the engine.
+Stop capture after 4,800,000 samples (five minutes at 16 kHz). Send the last partial audio block, then `stop`. The 310-second watchdog handles abandoned sessions and does not replace normal finalization. A working engine stays ready between takes while the context exists. If cancellation returns `ready: true`, start another take using the loaded engine. After explicit release, a failed engine or browser eviction, prepare again.
 
 `error` carries `code` and the last partial `text`, if any. `invalid_state` indicates a request cannot run in the current state. `invalid_audio`, `buffer_full`, `session_expired`, `engine_failed`, `prepare_failed`, `benchmark_unavailable`, `benchmark_transcript_unconfirmed`, and `device_too_slow` release model resources. The caller should retain its draft and decide which future audio to route elsewhere. Do not infer that previously delivered audio can be recovered.
 
@@ -44,4 +44,4 @@ The frame expires a take after 310 seconds and releases the idle engine after 45
 ffmpeg -f lavfi -i 'flite=text=Please open the window:voice=kal' -ac 1 -ar 16000 -f s16le benchmark.pcm
 ```
 
-The exact bytes, not a local re-synthesis, are versioned with the protocol. The sample uses no user inputs. A passing result is retained in browser storage for up to 24 hours, keyed by protocol, engine, model and fixture hashes.
+The sample uses no user inputs. A passing result is stored by protocol, engine, model, fixture and a hash of coarse browser capabilities. It expires when these inputs change or when runtime recognition fails. Normal idle time does not expire it.

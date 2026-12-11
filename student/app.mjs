@@ -9,6 +9,8 @@ const copy = {
     prepare: "Загрузить модель", record: "Записать", stop: "Остановить", cancel: "Отменить",
     local: "Работает локально", ready: "Готово к записи · Работает локально", loading: "Загрузка модели",
     opening: "Подключаем микрофон", closing: "Завершаем распознавание",
+    duration: "Достигнута максимальная длительность записи. Распознанный текст сохранён. Можно продолжить диктовку.",
+    emptyDuration: "Достигнута максимальная длительность записи. Речь не обнаружена.",
     initializing: "Подготовка модели", recording: "Идёт запись · Аудио остаётся на устройстве",
     unavailable: "Для записи нужен браузер с WebAssembly и доступом к микрофону по HTTPS.",
     error: "Распознавание прервалось. Полученный текст сохранён.", downloadError: "Модель не загрузилась. Попробуйте ещё раз.",
@@ -21,6 +23,8 @@ const copy = {
     prepare: "Load model", record: "Record", stop: "Stop", cancel: "Cancel",
     local: "Runs locally", ready: "Ready to record · Runs locally", loading: "Downloading model",
     opening: "Connecting microphone", closing: "Finishing transcription",
+    duration: "Maximum recording length reached. The transcript was kept. You can continue dictating.",
+    emptyDuration: "Maximum recording length reached. No speech was detected.",
     initializing: "Preparing model", recording: "Recording · Audio stays on this device",
     unavailable: "Recording requires a browser with WebAssembly and microphone access over HTTPS.",
     error: "Transcription stopped. Existing text was kept.", downloadError: "The model did not load. Try again.",
@@ -109,7 +113,6 @@ async function prepare() {
     if (engine !== candidate) return;
     performance.mark("speech-model-ready");
     setPhase("ready", "ready");
-    keepWarm();
   } catch {
     if (engine === candidate) discard("downloadError");
   }
@@ -131,7 +134,6 @@ function release(recording) {
 }
 
 function discard(reason) {
-  cancelWarm();
   if (capture) release(capture);
   capture = undefined;
   engine?.close();
@@ -153,7 +155,6 @@ function display(recording, events) {
 async function start() {
   let recording;
   try {
-    cancelWarm();
     const worker = engine;
     const context = new AudioContextClass();
     recording = {
@@ -181,6 +182,11 @@ async function start() {
     recording.accepting = true;
     worklet.port.onmessage = ({ data }) => {
       if (capture !== recording) return;
+      if (data?.type === "limit") {
+        if (phase === "closing") recording.onFlushed?.();
+        else void end(recording, true);
+        return;
+      }
       if (data?.type === "flushed") {
         if (data.id === recording.flushId) recording.onFlushed?.();
         return;
@@ -205,22 +211,6 @@ async function start() {
   }
 }
 const FLUSH_TIMEOUT_MS = 2000;
-const WARM_MS = 30000;
-let warmTimer;
-
-function cancelWarm() {
-  clearTimeout(warmTimer);
-  warmTimer = undefined;
-}
-
-function keepWarm() {
-  cancelWarm();
-  const candidate = engine;
-  warmTimer = setTimeout(() => {
-    warmTimer = undefined;
-    if (engine === candidate && phase === "ready") discard("local");
-  }, WARM_MS);
-}
 
 function flushWorklet(recording) {
   return new Promise((resolve, reject) => {
@@ -234,11 +224,11 @@ function flushWorklet(recording) {
   });
 }
 
-async function end(recording) {
+async function end(recording, hitLimit = false) {
   if (phase !== "recording" || capture !== recording) return;
   setPhase("closing", "closing");
   try {
-    await flushWorklet(recording);
+    if (!hitLimit) await flushWorklet(recording);
     recording.accepting = false;
     await Promise.all(recording.pending);
     if (capture !== recording) return;
@@ -246,8 +236,7 @@ async function end(recording) {
     display(recording, await recording.worker.request("stop"));
     if (capture !== recording) return;
     capture = undefined;
-    setPhase("ready", "ready");
-    keepWarm();
+    setPhase("ready", hitLimit ? (recording.hasText ? "duration" : "emptyDuration") : "ready");
   } catch {
     if (capture === recording) discard("error");
   }
@@ -279,7 +268,15 @@ ui.copy.addEventListener("click", async () => {
   try { await navigator.clipboard.writeText(ui.transcript.value); } catch { message = "copyError"; }
   if (phase === before && ["prepare", "ready"].includes(phase)) setPhase(phase, message);
 });
-window.addEventListener("pagehide", () => discard("local"));
+window.addEventListener("pagehide", (event) => {
+  if (!event.persisted) { discard("local"); return; }
+  const recording = capture;
+  if (!recording) return;
+  // Never resume a stale take after bfcache restore; the half-used engine session is dropped with it.
+  discard("local");
+  ui.transcript.value = recording.original;
+  render();
+});
 ui.cancel = document.createElement("button");
 ui.cancel.type = "button";
 ui.cancel.id = "cancel";
@@ -289,9 +286,13 @@ ui.cancel.hidden = true;
 ui.cancel.addEventListener("click", () => {
   const recording = capture;
   if (!recording || !["opening", "recording"].includes(phase)) return;
-  discard("local");
+  capture = undefined;
+  release(recording);
   ui.transcript.value = recording.original;
-  render();
+  setPhase("closing", "closing");
+  recording.worker.request("cancel").then(() => {
+    if (engine === recording.worker) setPhase("ready", "ready");
+  }).catch(() => { if (engine === recording.worker) discard("error"); });
 });
 ui.record.after(ui.cancel);
 localize();

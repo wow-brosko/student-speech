@@ -81,6 +81,9 @@ self.onmessage = async ({ data }) => {
       events = audio(data.pcm);
     } else if (type === "stop" && session) {
       events = finish();
+    } else if (type === "cancel" && session) {
+      wasm.tinyasr_session_free(session);
+      session = 0;
     } else if (type === "benchmark" && !session) {
       const started = performance.now();
       let first;
