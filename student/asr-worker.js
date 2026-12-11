@@ -34,6 +34,37 @@ function load(method, ...inputs) {
   }
 }
 
+function start(language) {
+  if (session) throw new Error("already_recording");
+  if (!["en", "ru", "uk"].includes(language)) throw new Error("unsupported_language");
+  const languages = encoder.encode(language + "\0");
+  const pointer = put(languages);
+  try {
+    session = wasm.tinyasr_session_new(model, pointer, 0, wasm.tinyasr_clock(), 1, 0);
+  } finally {
+    wasm.tinyasr_dealloc(pointer, languages.length);
+  }
+  if (!session) throw new Error("session_failed");
+}
+
+function audio(samples) {
+  const pointer = put(new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength));
+  try {
+    return JSON.parse(read(wasm.tinyasr_session_push(session, pointer, samples.length)));
+  } finally {
+    wasm.tinyasr_dealloc(pointer, samples.byteLength);
+  }
+}
+
+function finish() {
+  try {
+    return JSON.parse(read(wasm.tinyasr_session_finish(session)));
+  } finally {
+    wasm.tinyasr_session_free(session);
+    session = 0;
+  }
+}
+
 self.onmessage = async ({ data }) => {
   const { id, type } = data;
   try {
@@ -45,30 +76,25 @@ self.onmessage = async ({ data }) => {
       if (!model) throw new Error("model_failed");
       if (!loadPunctuation(data.punctuation)) throw new Error("punctuation_failed");
     } else if (type === "start") {
-      if (session) throw new Error("already_recording");
-      if (!["en", "ru", "uk"].includes(data.language)) throw new Error("unsupported_language");
-      const languages = encoder.encode(data.language + "\0");
-      const pointer = put(languages);
-      try {
-        session = wasm.tinyasr_session_new(model, pointer, 0, wasm.tinyasr_clock(), 1, 0);
-      } finally {
-        wasm.tinyasr_dealloc(pointer, languages.length);
-      }
-      if (!session) throw new Error("session_failed");
+      start(data.language);
     } else if (type === "audio" && session) {
-      const pointer = put(new Uint8Array(data.pcm.buffer));
-      try {
-        events = JSON.parse(read(wasm.tinyasr_session_push(session, pointer, data.pcm.length)));
-      } finally {
-        wasm.tinyasr_dealloc(pointer, data.pcm.byteLength);
-      }
+      events = audio(data.pcm);
     } else if (type === "stop" && session) {
-      try {
-        events = JSON.parse(read(wasm.tinyasr_session_finish(session)));
-      } finally {
-        wasm.tinyasr_session_free(session);
-        session = 0;
+      events = finish();
+    } else if (type === "benchmark" && !session) {
+      const started = performance.now();
+      let first;
+      start("en");
+      for (let offset = 0; offset < data.pcm.length; offset += 1600) {
+        const batch = audio(data.pcm.subarray(offset, offset + 1600));
+        if (first === undefined && batch.some((event) =>
+          event.words?.length || event.open?.length || event.tail?.length)) first = performance.now() - started;
+        events.push(...batch);
       }
+      events.push(...finish());
+      const elapsed = performance.now() - started;
+      self.postMessage({ id, events, measurement: { elapsed, firstMs: first ?? elapsed } });
+      return;
     }
     self.postMessage({ id, events });
   } catch {

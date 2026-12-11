@@ -144,7 +144,7 @@ export class SpeechEngine {
       const request = this.pending.get(data.id);
       if (!request) return;
       if (data.error) request.reject(new Error(data.error));
-      else request.resolve(data.events);
+      else request.resolve(data.measurement ? { events: data.events, ...data.measurement } : data.events);
     };
     this.worker.onerror = () => this.close();
   }
