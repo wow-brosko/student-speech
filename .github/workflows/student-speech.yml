@@ -22,6 +22,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          sparse-checkout: student
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: "22"
@@ -30,3 +31,31 @@ jobs:
           for file in student/*.js student/*.mjs; do node --check "$file" || exit; done
           python -m py_compile student/package.py
           bash -n student/build-wasm.sh
+
+  wasm-source-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RUSTUP_TOOLCHAIN: "1.91.1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            include
+            src
+            student
+            web/wasm
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+      - run: bash student/build-wasm.sh "$RUNNER_TEMP/student-speech.wasm"
+      - run: |
+          node --input-type=module - "$RUNNER_TEMP/student-speech.wasm" <<'JS'
+          import { readFileSync } from 'node:fs';
+          import assert from 'node:assert/strict';
+          const module = new WebAssembly.Module(readFileSync(process.argv[2]));
+          const exports = WebAssembly.Module.exports(module).map(entry => entry.name);
+          for (const name of ['memory', 'tinyasr_load', 'tinyasr_session_push', 'tinyasr_session_finish']) {
+            assert.ok(exports.includes(name), name);
+          }
+          JS
+          sha256sum "$RUNNER_TEMP/student-speech.wasm"
