@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Resampling adapted from the tinyasr web demo by Denys Karaush and contributors.
+// Resampling adapted from the tinyasr web demo by dkaraush and contributors.
 class SpeechMicrophone extends AudioWorkletProcessor {
   constructor() {
     super();
@@ -8,10 +8,28 @@ class SpeechMicrophone extends AudioWorkletProcessor {
     this.previousInput = 0;
     this.previousFiltered = 0;
     this.output = [];
+    this.finished = false;
+    this.port.onmessage = ({ data }) => { if (data?.type === "flush") this.flush(data.id); };
+  }
+
+  // Emit the tail and acknowledge on the same ordered port, so PCM always precedes the ack.
+  flush(id) {
+    // offset === -1 means the next sample lands exactly on the last input sample; anything
+    // later would need unseen input, so it is not extrapolated.
+    if (this.offset <= -1 + 1e-9) this.output.push(this.previousFiltered);
+    if (this.output.length) {
+      const frame = Float32Array.from(this.output);
+      this.port.postMessage(frame, [frame.buffer]);
+    }
+    this.output = [];
+    this.offset = 0;
+    this.finished = true;
+    this.port.postMessage({ type: "flushed", id });
   }
 
   process(inputs) {
-    const channel = inputs[0][0];
+    if (this.finished) return false;
+    const channel = inputs[0]?.[0];
     if (!channel) return true;
     const filtered = new Float32Array(channel.length);
     for (let i = 0; i < channel.length; i++) {
@@ -29,7 +47,7 @@ class SpeechMicrophone extends AudioWorkletProcessor {
     this.offset = position - channel.length;
     this.previousInput = channel[channel.length - 1];
     this.previousFiltered = filtered[channel.length - 1];
-    if (this.output.length >= 640) {
+    if (this.output.length >= 1600) {
       const frame = Float32Array.from(this.output);
       this.output = [];
       this.port.postMessage(frame, [frame.buffer]);

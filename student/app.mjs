@@ -48,7 +48,7 @@ ui.language.value = language;
 const AudioContextClass = window.AudioContext || window.webkitAudioContext;
 const available = window.isSecureContext && window.WebAssembly && window.Worker
   && window.DecompressionStream && navigator.mediaDevices?.getUserMedia
-  && AudioContextClass && window.AudioWorkletNode;
+  && AudioContextClass && window.AudioWorkletNode && window.crypto?.subtle;
 
 function render() {
   const strings = copy[locale];
@@ -60,6 +60,7 @@ function render() {
   ui.record.disabled = !available || phase === "closing";
   ui.language.disabled = busy;
   ui.clear.disabled = busy || !ui.transcript.value;
+  ui.cancel.hidden = !["opening", "recording"].includes(phase);
   ui.copy.disabled = !ui.transcript.value;
   ui.transcript.readOnly = ["opening", "recording", "closing"].includes(phase);
   let detail = strings[available ? status : "unavailable"];
@@ -108,12 +109,21 @@ async function prepare() {
     if (engine !== candidate) return;
     performance.mark("speech-model-ready");
     setPhase("ready", "ready");
+    keepWarm();
   } catch {
     if (engine === candidate) discard("downloadError");
   }
 }
 
 function release(recording) {
+  if (recording.released) return;
+  recording.released = true;
+  recording.accepting = false;
+  recording.rejectFlush?.(new Error("recording_released"));
+  if (recording.worklet) {
+    recording.worklet.port.onmessage = null;
+    recording.worklet.onprocessorerror = null;
+  }
   recording.worklet?.disconnect();
   recording.input?.disconnect();
   recording.stream?.getTracks().forEach((track) => track.stop());
@@ -121,6 +131,7 @@ function release(recording) {
 }
 
 function discard(reason) {
+  cancelWarm();
   if (capture) release(capture);
   capture = undefined;
   engine?.close();
@@ -142,15 +153,19 @@ function display(recording, events) {
 async function start() {
   let recording;
   try {
+    cancelWarm();
     const worker = engine;
     const context = new AudioContextClass();
-    recording = { context, worker, transcript: new Transcript(), prefix: ui.transcript.value };
+    recording = {
+      context, worker, transcript: new Transcript(), prefix: ui.transcript.value,
+      original: ui.transcript.value, pending: new Set(), accepting: false,
+    };
     if (recording.prefix && !/\s$/.test(recording.prefix)) recording.prefix += "\n";
     capture = recording;
     setPhase("opening", "opening");
     const running = context.resume();
     const microphone = navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
-      if (capture !== recording) stream.getTracks().forEach((track) => track.stop());
+      if (capture !== recording || recording.released) stream.getTracks().forEach((track) => track.stop());
       else recording.stream = stream;
     });
     await Promise.all([
@@ -163,14 +178,24 @@ async function start() {
     const worklet = new AudioWorkletNode(context, "speech-microphone", { numberOfOutputs: 0 });
     recording.input = input;
     recording.worklet = worklet;
-    worklet.port.onmessage = ({ data: pcm }) => {
-      if (capture !== recording || phase !== "recording") return;
-      worker.request("audio", { pcm }, [pcm.buffer]).then((events) => display(recording, events))
-        .catch(() => { if (capture === recording) discard("error"); });
+    recording.accepting = true;
+    worklet.port.onmessage = ({ data }) => {
+      if (capture !== recording) return;
+      if (data?.type === "flushed") {
+        if (data.id === recording.flushId) recording.onFlushed?.();
+        return;
+      }
+      if (!recording.accepting && !recording.onFlushed) return;
+      const pcm = data;
+      if (!(pcm instanceof Float32Array)) return;
+      const request = worker.request("audio", { pcm }, [pcm.buffer]).then((events) => display(recording, events))
+        .catch(() => { if (capture === recording) discard("error"); })
+        .finally(() => recording.pending.delete(request));
+      recording.pending.add(request);
     };
     worklet.onprocessorerror = () => { if (capture === recording) discard("error"); };
     for (const track of recording.stream.getTracks()) {
-      track.addEventListener("ended", () => { if (capture === recording) end(); }, { once: true });
+      track.addEventListener("ended", () => { if (capture === recording) end(recording); }, { once: true });
     }
     input.connect(worklet);
     performance.mark("speech-record-start");
@@ -179,17 +204,50 @@ async function start() {
     if (capture === recording) discard("microphone");
   }
 }
+const FLUSH_TIMEOUT_MS = 2000;
+const WARM_MS = 30000;
+let warmTimer;
 
-async function end() {
-  if (phase !== "recording") return;
-  const recording = capture;
+function cancelWarm() {
+  clearTimeout(warmTimer);
+  warmTimer = undefined;
+}
+
+function keepWarm() {
+  cancelWarm();
+  const candidate = engine;
+  warmTimer = setTimeout(() => {
+    warmTimer = undefined;
+    if (engine === candidate && phase === "ready") discard("local");
+  }, WARM_MS);
+}
+
+function flushWorklet(recording) {
+  return new Promise((resolve, reject) => {
+    const port = recording.worklet.port;
+    const timer = setTimeout(() => reject(new Error("flush_timeout")), FLUSH_TIMEOUT_MS);
+    recording.flushId = 1;
+    recording.onFlushed = () => { clearTimeout(timer); resolve(); };
+    recording.rejectFlush = (error) => { clearTimeout(timer); reject(error); };
+    try { port.postMessage({ type: "flush", id: recording.flushId }); }
+    catch (error) { recording.rejectFlush(error); }
+  });
+}
+
+async function end(recording) {
+  if (phase !== "recording" || capture !== recording) return;
   setPhase("closing", "closing");
-  release(recording);
   try {
+    await flushWorklet(recording);
+    recording.accepting = false;
+    await Promise.all(recording.pending);
+    if (capture !== recording) return;
+    release(recording);
     display(recording, await recording.worker.request("stop"));
     if (capture !== recording) return;
     capture = undefined;
     setPhase("ready", "ready");
+    keepWarm();
   } catch {
     if (capture === recording) discard("error");
   }
@@ -198,7 +256,7 @@ async function end() {
 ui.record.addEventListener("click", () => {
   if (phase === "prepare") prepare().catch(() => discard("downloadError"));
   else if (phase === "ready") start();
-  else if (phase === "recording") end();
+  else if (phase === "recording") end(capture);
   else if (phase === "loading" || phase === "opening") discard("local");
 });
 ui.locale.addEventListener("change", () => {
@@ -222,4 +280,18 @@ ui.copy.addEventListener("click", async () => {
   if (phase === before && ["prepare", "ready"].includes(phase)) setPhase(phase, message);
 });
 window.addEventListener("pagehide", () => discard("local"));
+ui.cancel = document.createElement("button");
+ui.cancel.type = "button";
+ui.cancel.id = "cancel";
+ui.cancel.className = ui.clear.className;
+ui.cancel.dataset.copy = "cancel";
+ui.cancel.hidden = true;
+ui.cancel.addEventListener("click", () => {
+  const recording = capture;
+  if (!recording || !["opening", "recording"].includes(phase)) return;
+  discard("local");
+  ui.transcript.value = recording.original;
+  render();
+});
+ui.record.after(ui.cancel);
 localize();

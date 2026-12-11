@@ -15,4 +15,6 @@ To rebuild the single-thread engine from source, install Rust and its `wasm32-un
 
 The browser adaptation, tinyasr engine, and tinyasr weights are GPL-3.0-or-later. See the [original license](../LICENSE) and [upstream sources and credits](https://github.com/dkaraush/tinyasr/tree/f50c63d42b985eac40ea987f2988372c4d6d2383). The upstream README attributes YODAS v3 for training data and Silero VAD (MIT) for voice activity detection. The package source link is pinned to the exact Student Speech commit.
 
-Before deploying a binary and model archive, verify the upstream training and export materials, third-party notices and corresponding source for the distributed files. The preview has no embedded consumer yet. Any embedding must independently verify microphone behavior and the distribution boundary with the consuming application.
+The [embedding contract](embedding.md) accepts PCM through an allowlisted browser message channel. The standalone page and the embedded frame have separate entrypoints.
+
+Before deploying a binary and model archive, verify the upstream training and export materials, third-party notices and corresponding source for the distributed files. Evaluate the applicable distribution obligations for the concrete caller and this frame before deploying them together.

@@ -19,6 +19,13 @@ APP_FILES = (
     "microphone-worklet.js",
     "source.html",
     "assets.json",
+    "embed.html",
+    "embed.mjs",
+    "embed-parents.json",
+    "benchmark.mjs",
+    "benchmark.pcm",
+    "provenance.md",
+    "silero-vad-LICENSE",
 )
 
 

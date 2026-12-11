@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Single-thread streaming adapter adapted from the tinyasr web demo by Denys Karaush and contributors.
+// Single-thread streaming adapter adapted from the tinyasr web demo by dkaraush and contributors.
 let wasm;
 let model;
 let session;
