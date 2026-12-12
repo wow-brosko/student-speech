@@ -12,6 +12,10 @@ class SpeechMicrophone extends AudioWorkletProcessor {
     const maximum = options?.processorOptions?.maxSamples;
     this.maximum = Number.isSafeInteger(maximum) && maximum > 0 && maximum <= 4800000 ? maximum : 4800000;
     this.finished = false;
+    this.diagnostics = options?.processorOptions?.diagnostics === true;
+    this.rendered = 0;
+    this.inputFrames = 0;
+    this.nextReport = sampleRate;
     this.port.onmessage = ({ data }) => { if (data?.type === "flush") this.flush(data.id); };
   }
 
@@ -37,6 +41,14 @@ class SpeechMicrophone extends AudioWorkletProcessor {
   process(inputs) {
     if (this.finished) return false;
     const channel = inputs[0]?.[0];
+    if (this.diagnostics) {
+      this.rendered += (channel?.length || 128);
+      this.inputFrames += channel?.length || 0;
+      if (this.rendered >= this.nextReport) {
+        this.port.postMessage({ type: "capture_status", inputFrames: this.inputFrames, pcmSamples: this.total });
+        this.nextReport += sampleRate;
+      }
+    }
     if (!channel) return true;
     const filtered = new Float32Array(channel.length);
     for (let i = 0; i < channel.length; i++) {
@@ -58,7 +70,7 @@ class SpeechMicrophone extends AudioWorkletProcessor {
     this.offset = position - channel.length;
     this.previousInput = channel[channel.length - 1];
     this.previousFiltered = filtered[channel.length - 1];
-    if (this.output.length >= 1600) {
+    if (this.output.length >= 640) {
       const frame = Float32Array.from(this.output);
       this.output = [];
       this.port.postMessage(frame, [frame.buffer]);

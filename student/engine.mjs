@@ -2,6 +2,7 @@
 const assetDir = new URL("./assets/", import.meta.url);
 const manifestUrl = new URL("./assets.json", import.meta.url);
 const modelFile = "en-ru-uk.tzf.gz";
+const relaxedFile = "tinyasr-relaxed.wasm";
 // The standalone owner preview uses HTTP authentication on its own origin.
 const credentials = new URL(import.meta.url).pathname.startsWith("/preview/") ? "same-origin" : "omit";
 // Explicit allow-list: served file name -> manifest key.
@@ -32,6 +33,12 @@ export async function loadManifest(signal) {
     const digest = Object.hasOwn(files, key) ? files[key] : undefined;
     if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) throw new Error("manifest_invalid");
     digests.set(file, digest);
+  }
+  const relaxedKey = "web/" + relaxedFile;
+  if (Object.hasOwn(files, relaxedKey)) {
+    const digest = files[relaxedKey];
+    if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) throw new Error("manifest_invalid");
+    digests.set(relaxedFile, digest);
   }
   return { version: data.upstream, digests };
 }
@@ -148,7 +155,8 @@ export class SpeechEngine {
       if (data.error) request.reject(new Error(data.error));
       else request.resolve(data.measurement ? { events: data.events, ...data.measurement } : data.events);
     };
-    this.worker.onerror = () => this.close();
+    this.worker.onerror = () => this.close("worker_crashed");
+    this.worker.onmessageerror = () => this.close("worker_crashed");
   }
 
   async load(progress, initializing) {
@@ -156,15 +164,25 @@ export class SpeechEngine {
     const signal = this.downloads.signal;
     try {
       const manifest = await loadManifest(signal);
-      const [wasm, model, vad, punctuation] = await Promise.all([
-        fetchFile("tinyasr.wasm", manifest, signal),
+      const standard = "tinyasr.wasm";
+      const loadWasm = async () => {
+        if (manifest.digests.has(relaxedFile)) {
+          const relaxed = await fetchFile(relaxedFile, manifest, signal);
+          if (WebAssembly.validate(relaxed)) return { wasm: relaxed, file: relaxedFile, build: "relaxed-simd" };
+        }
+        return { wasm: await fetchFile(standard, manifest, signal), file: standard, build: "simd" };
+      };
+      const [binary, model, vad, punctuation] = await Promise.all([
+        loadWasm(),
         fetchFile(modelFile, manifest, signal, progress).then(inflate),
         fetchFile("silero_vad.onnx.gz", manifest, signal).then(inflate),
         fetchFile("tinypar.tpar.gz", manifest, signal).then(inflate),
       ]);
+      const { wasm, file, build } = binary;
+      this.build = build;
       initializing();
       await this.request("init", { wasm, model, vad, punctuation }, [wasm, model, vad, punctuation], 20_000);
-      return manifest.version + ":" + manifest.digests.get("tinyasr.wasm") + ":" + manifest.digests.get(modelFile);
+      return manifest.version + ":" + manifest.digests.get(file) + ":" + manifest.digests.get(modelFile);
     } catch (error) {
       this.downloads.abort(); // fatal: cancel sibling downloads
       throw error;
@@ -174,10 +192,11 @@ export class SpeechEngine {
   }
 
   request(type, payload = {}, transfer = [], timeout = 8_000) {
-    if (this.closed || this.pending.size >= 75) return Promise.reject(new Error("engine_unavailable"));
+    if (this.closed) return Promise.reject(new Error(this.closeReason));
+    if (this.pending.size >= 75) return Promise.reject(new Error("backlog_overflow"));
     const id = ++this.counter;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.close(), timeout);
+      const timer = setTimeout(() => this.close("worker_timeout"), timeout);
       const finish = (settle) => (value) => {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -193,11 +212,12 @@ export class SpeechEngine {
     });
   }
 
-  close() {
+  close(reason = "engine_closed") {
     if (this.closed) return;
     this.closed = true;
+    this.closeReason = reason;
     this.downloads.abort();
     this.worker.terminate();
-    for (const request of this.pending.values()) request.reject(new Error("engine_closed"));
+    for (const request of this.pending.values()) request.reject(new Error(reason));
   }
 }

@@ -37,12 +37,16 @@ function load(method, ...inputs) {
 function start(language) {
   if (session) throw new Error("already_recording");
   if (!["en", "ru", "uk"].includes(language)) throw new Error("unsupported_language");
-  const languages = encoder.encode(language + "\0");
+  const languages = encoder.encode((language === "en" ? "en" : language + ",en") + "\0");
+  const initial = encoder.encode(language + "\0");
   const pointer = put(languages);
+  let initialPointer;
   try {
-    session = wasm.tinyasr_session_new(model, pointer, 0, wasm.tinyasr_clock(), 1, 0);
+    initialPointer = put(initial);
+    session = wasm.tinyasr_session_new(model, pointer, initialPointer, wasm.tinyasr_clock(), 1, 0);
   } finally {
     wasm.tinyasr_dealloc(pointer, languages.length);
+    if (initialPointer) wasm.tinyasr_dealloc(initialPointer, initial.length);
   }
   if (!session) throw new Error("session_failed");
 }
@@ -100,8 +104,10 @@ self.onmessage = async ({ data }) => {
       return;
     }
     self.postMessage({ id, events });
-  } catch {
-    self.postMessage({ id, error: "engine_failed" });
+  } catch (error) {
+    const failure = error instanceof WebAssembly.RuntimeError ? "wasm_runtime_error"
+      : type === "init" ? "wasm_init_failed" : type === "start" ? "session_failed" : "decode_failed";
+    self.postMessage({ id, error: failure });
   }
 };
 

@@ -15,6 +15,7 @@ APP_FILES = (
     "index.html",
     "style.css",
     "app.mjs",
+    "diagnostics.mjs",
     "engine.mjs",
     "asr-worker.js",
     "microphone-worklet.js",
@@ -67,6 +68,7 @@ def main():
 
     manifest = json.loads((source / "assets.json").read_text(encoding="utf-8"))
     wasm_path = "web/tinyasr.wasm"
+    relaxed_path = "web/tinyasr-relaxed.wasm"
     receipt = None
     if args.wasm_artifact:
         receipt = json.loads((args.wasm_artifact / "wasm-build.json").read_text(encoding="utf-8"))
@@ -74,10 +76,14 @@ def main():
                 or type(receipt.get("build_run_id")) is not int or receipt["build_run_id"] <= 0):
             parser.error("WASM receipt is invalid or belongs to a different source commit")
         manifest["files"][wasm_path] = receipt["sha256"]
+        if "relaxed_sha256" in receipt:
+            if not re.fullmatch(r"[a-f0-9]{64}", receipt["relaxed_sha256"]):
+                parser.error("Relaxed SIMD WASM receipt is invalid")
+            manifest["files"][relaxed_path] = receipt["relaxed_sha256"]
     assets = {}
     for upstream_path, expected in manifest["files"].items():
-        file = (args.wasm_artifact / "student-speech.wasm"
-                if args.wasm_artifact and upstream_path == wasm_path else args.assets / Path(upstream_path).name)
+        name = {wasm_path: "student-speech.wasm", relaxed_path: "student-speech-relaxed.wasm"}.get(upstream_path)
+        file = args.wasm_artifact / name if args.wasm_artifact and name else args.assets / Path(upstream_path).name
         with file.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if digest != expected:

@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { SpeechEngine, Transcript } from "./engine.mjs";
+import { createDiagnostics } from "./diagnostics.mjs";
 
 const ui = Object.fromEntries([...document.querySelectorAll("[id]")].map((node) => [node.id, node]));
+const diagnostics = createDiagnostics();
+const rawMic = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+const maxSamples = 4800000;
+const trace = (name, data) => diagnostics.record(name, data);
 const copy = {
   ru: {
     interface: "Язык интерфейса", transcript: "Расшифровка", copy: "Копировать", clear: "Очистить",
@@ -78,6 +83,7 @@ function render() {
 function setPhase(next, reason) {
   phase = next;
   status = reason;
+  trace("phase", { phase: next });
   render();
 }
 
@@ -112,9 +118,17 @@ async function prepare() {
     );
     if (engine !== candidate) return;
     performance.mark("speech-model-ready");
+    trace("engine", { build: candidate.build });
     setPhase("ready", "ready");
-  } catch {
-    if (engine === candidate) discard("downloadError");
+  } catch (error) {
+    if (engine === candidate) {
+      trace("fault", {
+        reason: "load_error",
+        fault: error.message === "asset_corrupt" ? "digest_mismatch" : error.message,
+        errorClass: error.name,
+      });
+      discard("downloadError");
+    }
   }
 }
 
@@ -122,6 +136,7 @@ function release(recording) {
   if (recording.released) return;
   recording.released = true;
   recording.accepting = false;
+  clearTimeout(recording.inputTimer);
   recording.rejectFlush?.(new Error("recording_released"));
   if (recording.worklet) {
     recording.worklet.port.onmessage = null;
@@ -129,8 +144,130 @@ function release(recording) {
   }
   recording.worklet?.disconnect();
   recording.input?.disconnect();
+  recording.silent?.disconnect();
   recording.stream?.getTracks().forEach((track) => track.stop());
   recording.context.close().catch(() => {});
+}
+
+function reportTrack(recording, track) {
+  trace("track", { trackMuted: track.muted, trackReadyState: track.readyState });
+  track.addEventListener("mute", () => { if (capture === recording) trace("track", { trackMuted: true, reason: "muted" }); });
+  track.addEventListener("unmute", () => { if (capture === recording) trace("track", { trackMuted: false }); });
+  track.addEventListener("ended", () => {
+    if (capture !== recording || !recording.stream?.getAudioTracks().includes(track)) return;
+    trace("track", { reason: "track_ended", trackReadyState: track.readyState });
+    void end(recording);
+  }, { once: true });
+}
+
+function failTake(recording, fault, error, reason = "worker_error") {
+  if (capture !== recording) return;
+  trace("fault", { fault, reason, errorClass: error?.name, backlog: recording.pending.size });
+  discard("error");
+}
+
+async function retryMicrophone(recording) {
+  if (capture !== recording || !recording.raw || phase !== "recording") return;
+  recording.raw = false;
+  recording.replacing = true;
+  recording.accepting = false;
+  clearTimeout(recording.inputTimer);
+  trace("track", { reason: "raw_retry" });
+  recording.input.disconnect();
+  recording.worklet.port.onmessage = null;
+  recording.worklet.disconnect();
+  recording.silent.disconnect();
+  recording.stream.getTracks().forEach((track) => track.stop());
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (capture !== recording || phase !== "recording") {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    recording.stream = stream;
+    if (recording.context.state === "suspended") await recording.context.resume();
+    if (capture === recording && phase === "recording") {
+      attachMicrophone(recording);
+      recording.replacing = false;
+    }
+  } catch (error) { failTake(recording, "audio_underrun", error, "no_input"); }
+}
+
+function attachMicrophone(recording) {
+  const { context, stream, worker } = recording;
+  const input = context.createMediaStreamSource(stream);
+  const worklet = new AudioWorkletNode(context, "speech-microphone", {
+    processorOptions: { diagnostics: diagnostics.enabled, maxSamples: maxSamples - recording.samples },
+  });
+  // Keep the rendering graph active on WebKit without routing microphone sound to the speakers.
+  const silent = context.createGain();
+  silent.gain.value = 0;
+  worklet.connect(silent);
+  silent.connect(context.destination);
+  Object.assign(recording, { input, worklet, silent, accepting: true, inputSamples: 0, inputPeak: 0 });
+  clearTimeout(recording.inputTimer);
+  recording.inputTimer = setTimeout(() => {
+    if (capture !== recording || phase !== "recording" || recording.inputSamples) return;
+    if (recording.raw) void retryMicrophone(recording);
+    else failTake(recording, "audio_underrun", undefined, "no_input");
+  }, 3500);
+  worklet.port.onmessage = ({ data }) => {
+    if (capture !== recording || recording.worklet !== worklet) return;
+    if (data?.type === "capture_status") {
+      trace("worklet", { inputFrames: data.inputFrames, pcmSamples: data.pcmSamples });
+      return;
+    }
+    if (data?.type === "limit") {
+      trace("flush", { reason: "limit", pcmSamples: recording.samples });
+      if (phase === "closing") recording.onFlushed?.();
+      else void end(recording, true);
+      return;
+    }
+    if (data?.type === "flushed") {
+      if (data.id === recording.flushId) recording.onFlushed?.();
+      return;
+    }
+    if (!recording.accepting && !recording.onFlushed) return;
+    if (!(data instanceof Float32Array)) return;
+    const length = data.length;
+    const inspect = diagnostics.enabled || recording.inputSamples < 32000;
+    let peak = 0, squared = 0;
+    if (inspect) {
+      for (const value of data) {
+        peak = Math.max(peak, Math.abs(value));
+        if (diagnostics.enabled) squared += value * value;
+      }
+      recording.inputPeak = Math.max(recording.inputPeak, peak);
+    }
+    const first = recording.inputSamples === 0;
+    recording.inputSamples += length;
+    recording.samples += length;
+    if (first) trace("worklet", { samples: length, peak, rms: Math.sqrt(squared / length) });
+    if (recording.inputSamples >= 32000 && recording.inputPeak < 0.001) {
+      if (recording.raw) { void retryMicrophone(recording); return; }
+      if (!recording.silentWarning) trace("worklet", { reason: "muted", peak: recording.inputPeak });
+      recording.silentWarning = true;
+    }
+    const sentAt = performance.now();
+    const packet = ++recording.sent;
+    const request = worker.request("audio", { pcm: data }, [data.buffer]).then((events) => {
+      if (capture !== recording) return;
+      recording.received++;
+      if (diagnostics.enabled) {
+        const values = { workerSent: recording.sent, workerConsumed: recording.received,
+          backlog: Math.max(0, recording.pending.size - 1), pcmSamples: recording.samples,
+          decodeMs: performance.now() - sentAt, peak, rms: Math.sqrt(squared / length) };
+        diagnostics.counters(values);
+        if (packet === 1 || packet % 25 === 0) trace("decode", values);
+      }
+      display(recording, events);
+    }).catch((error) => failTake(recording, error.message, error))
+      .finally(() => recording.pending.delete(request));
+    recording.pending.add(request);
+  };
+  worklet.onprocessorerror = () => failTake(recording, "worklet_error");
+  for (const track of stream.getAudioTracks()) reportTrack(recording, track);
+  input.connect(worklet);
 }
 
 function discard(reason) {
@@ -160,12 +297,17 @@ async function start() {
     recording = {
       context, worker, transcript: new Transcript(), prefix: ui.transcript.value,
       original: ui.transcript.value, pending: new Set(), accepting: false,
+      raw: true, samples: 0, sent: 0, received: 0,
     };
     if (recording.prefix && !/\s$/.test(recording.prefix)) recording.prefix += "\n";
     capture = recording;
     setPhase("opening", "opening");
+    trace("context", { contextRate: context.sampleRate, contextState: context.state });
+    context.addEventListener("statechange", () => {
+      if (capture === recording) trace("context", { contextRate: context.sampleRate, contextState: context.state });
+    });
     const running = context.resume();
-    const microphone = navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
+    const microphone = navigator.mediaDevices.getUserMedia({ audio: rawMic }).then((stream) => {
       if (capture !== recording || recording.released) stream.getTracks().forEach((track) => track.stop());
       else recording.stream = stream;
     });
@@ -175,39 +317,14 @@ async function start() {
     ]);
     if (capture !== recording) return;
     if (!recording.stream?.active || context.state !== "running") throw new Error("microphone");
-    const input = context.createMediaStreamSource(recording.stream);
-    const worklet = new AudioWorkletNode(context, "speech-microphone", { numberOfOutputs: 0 });
-    recording.input = input;
-    recording.worklet = worklet;
-    recording.accepting = true;
-    worklet.port.onmessage = ({ data }) => {
-      if (capture !== recording) return;
-      if (data?.type === "limit") {
-        if (phase === "closing") recording.onFlushed?.();
-        else void end(recording, true);
-        return;
-      }
-      if (data?.type === "flushed") {
-        if (data.id === recording.flushId) recording.onFlushed?.();
-        return;
-      }
-      if (!recording.accepting && !recording.onFlushed) return;
-      const pcm = data;
-      if (!(pcm instanceof Float32Array)) return;
-      const request = worker.request("audio", { pcm }, [pcm.buffer]).then((events) => display(recording, events))
-        .catch(() => { if (capture === recording) discard("error"); })
-        .finally(() => recording.pending.delete(request));
-      recording.pending.add(request);
-    };
-    worklet.onprocessorerror = () => { if (capture === recording) discard("error"); };
-    for (const track of recording.stream.getTracks()) {
-      track.addEventListener("ended", () => { if (capture === recording) end(recording); }, { once: true });
-    }
-    input.connect(worklet);
+    attachMicrophone(recording);
     performance.mark("speech-record-start");
     setPhase("recording", "recording");
-  } catch {
-    if (capture === recording) discard("microphone");
+  } catch (error) {
+    if (capture === recording) {
+      trace("fault", { fault: error.message, errorClass: error.name });
+      discard("microphone");
+    }
   }
 }
 const FLUSH_TIMEOUT_MS = 2000;
@@ -228,7 +345,7 @@ async function end(recording, hitLimit = false) {
   if (phase !== "recording" || capture !== recording) return;
   setPhase("closing", "closing");
   try {
-    if (!hitLimit) await flushWorklet(recording);
+    if (!hitLimit && !recording.replacing) await flushWorklet(recording);
     recording.accepting = false;
     await Promise.all(recording.pending);
     if (capture !== recording) return;
@@ -237,8 +354,8 @@ async function end(recording, hitLimit = false) {
     if (capture !== recording) return;
     capture = undefined;
     setPhase("ready", hitLimit ? (recording.hasText ? "duration" : "emptyDuration") : "ready");
-  } catch {
-    if (capture === recording) discard("error");
+  } catch (error) {
+    failTake(recording, error.message, error, error.message === "flush_timeout" ? "timeout" : "decode_error");
   }
 }
 
@@ -295,4 +412,5 @@ ui.cancel.addEventListener("click", () => {
   }).catch(() => { if (engine === recording.worker) discard("error"); });
 });
 ui.record.after(ui.cancel);
+diagnostics.mount(document.querySelector("main"));
 localize();
