@@ -2,6 +2,8 @@
 const assetDir = new URL("./assets/", import.meta.url);
 const manifestUrl = new URL("./assets.json", import.meta.url);
 const modelFile = "en-ru-uk.tzf.gz";
+// The standalone owner preview uses HTTP authentication on its own origin.
+const credentials = new URL(import.meta.url).pathname.startsWith("/preview/") ? "same-origin" : "omit";
 // Explicit allow-list: served file name -> manifest key.
 const allowedFiles = {
   "tinyasr.wasm": "web/tinyasr.wasm",
@@ -15,7 +17,7 @@ const allowedFiles = {
 // contexts (HTTPS or localhost). Without it loading fails; nothing is skipped.
 export async function loadManifest(signal) {
   const response = await fetch(manifestUrl, {
-    signal, credentials: "omit", redirect: "error", cache: "force-cache",
+    signal, credentials, redirect: "error", cache: "force-cache",
   });
   if (!response.ok) throw new Error("manifest_unavailable");
   let data;
@@ -52,7 +54,7 @@ async function openModelCache(manifest) {
 
 async function download(url, signal, progress, mode) {
   const response = await fetch(url, {
-    signal, credentials: "omit", redirect: "error", cache: mode,
+    signal, credentials, redirect: "error", cache: mode,
   });
   if (!response.ok) throw new Error("asset_unavailable");
   if (!progress || !response.body) {
