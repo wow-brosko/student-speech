@@ -35,7 +35,7 @@ export async function qualify(engine, version) {
   } catch {}
 
   const response = await fetch(new URL("./benchmark.pcm", import.meta.url), {
-    credentials: "omit", redirect: "error", cache: "force-cache", signal: AbortSignal.timeout(3000),
+    credentials: "same-origin", redirect: "error", cache: "force-cache", signal: AbortSignal.timeout(3000),
   });
   if (!response.ok) throw new Error("benchmark_unavailable");
   const buffer = await response.arrayBuffer();
