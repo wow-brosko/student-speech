@@ -197,7 +197,7 @@ function handle(port) {
 if (window.parent !== window) {
   // Register before the independent config read so a fast parent cannot lose its handshake.
   const parents = fetch(new URL("./embed-parents.json", import.meta.url), {
-    credentials: "omit", redirect: "error", cache: "no-store",
+    credentials: "same-origin", redirect: "error", cache: "no-store",
   }).then((response) => response.ok ? response.json() : []).catch(() => []);
   let connected = false;
   window.addEventListener("message", async (event) => {

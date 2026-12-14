@@ -3,8 +3,8 @@ const assetDir = new URL("./assets/", import.meta.url);
 const manifestUrl = new URL("./assets.json", import.meta.url);
 const modelFile = "en-ru-uk.tzf.gz";
 const relaxedFile = "tinyasr-relaxed.wasm";
-// The standalone owner preview uses HTTP authentication on its own origin.
-const credentials = new URL(import.meta.url).pathname.startsWith("/preview/") ? "same-origin" : "omit";
+// Asset requests stay on this package origin and may use its session cookie.
+const credentials = "same-origin";
 // Explicit allow-list: served file name -> manifest key.
 const allowedFiles = {
   "tinyasr.wasm": "web/tinyasr.wasm",
