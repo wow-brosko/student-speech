@@ -1,3 +1,9 @@
+# Student Speech
+
+Student Speech is a browser voice recorder and transcriber from ABrosko Open Source. Audio is processed on the device using the English, Russian and Ukrainian model from [tinyasr](https://github.com/dkaraush/tinyasr). The fork retains upstream history and attribution. [Preview setup and license notes](student/README.md).
+
+---
+
 # tinyasr
 
 **Tiny** **A**utomatic **S**peech **R**ecognition library for running new trained Zipformer2 and Zapformer models, aimed to bring accurate on device speech recognition with small to download models.
